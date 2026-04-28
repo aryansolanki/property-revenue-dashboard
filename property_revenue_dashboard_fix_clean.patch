@@ -1,0 +1,356 @@
+diff --git a/backend/app/core/database_pool.py b/backend/app/core/database_pool.py
+--- a/backend/app/core/database_pool.py
++++ b/backend/app/core/database_pool.py
+@@ -1,6 +1,5 @@
+ import asyncio
+ from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+-from sqlalchemy.pool import QueuePool
+ import logging
+ from ..config import settings
+ 
+@@ -10,42 +9,43 @@
+     def __init__(self):
+         self.engine = None
+         self.session_factory = None
+-        
++
+     async def initialize(self):
+         """Initialize database connection pool"""
+         try:
+-            # Create async engine with connection pooling
+-            database_url = f"postgresql+asyncpg://{settings.supabase_db_user}:{settings.supabase_db_password}@{settings.supabase_db_host}:{settings.supabase_db_port}/{settings.supabase_db_name}"
+-            
++            # docker-compose provides DATABASE_URL. SQLAlchemy async requires asyncpg.
++            database_url = settings.database_url
++            if database_url.startswith("postgresql://"):
++                database_url = database_url.replace("postgresql://", "postgresql+asyncpg://", 1)
++
+             self.engine = create_async_engine(
+                 database_url,
+-                poolclass=QueuePool,
+                 pool_size=20,  # Number of connections to maintain
+                 max_overflow=30,  # Additional connections when needed
+                 pool_pre_ping=True,  # Validate connections
+                 pool_recycle=3600,  # Recycle connections every hour
+                 echo=False  # Set to True for SQL debugging
+             )
+-            
++
+             self.session_factory = async_sessionmaker(
+                 bind=self.engine,
+                 class_=AsyncSession,
+                 expire_on_commit=False
+             )
+-            
++
+             logger.info("✅ Database connection pool initialized")
+-            
++
+         except Exception as e:
+             logger.error(f"❌ Database pool initialization failed: {e}")
+             self.engine = None
+             self.session_factory = None
+-    
++
+     async def close(self):
+         """Close database connections"""
+         if self.engine:
+             await self.engine.dispose()
+-    
+-    async def get_session(self) -> AsyncSession:
++
++    def get_session(self) -> AsyncSession:
+         """Get database session from pool"""
+         if not self.session_factory:
+             raise Exception("Database pool not initialized")
+diff --git a/backend/app/services/cache.py b/backend/app/services/cache.py
+--- a/backend/app/services/cache.py
++++ b/backend/app/services/cache.py
+@@ -1,29 +1,37 @@
+ import json
+ import redis.asyncio as redis
+-from typing import Dict, Any
++from typing import Dict, Any, Optional
+ import os
+ 
+ # Initialize Redis client (typically configured centrally).
+ redis_client = redis.Redis.from_url(os.getenv("REDIS_URL", "redis://localhost:6379/0"))
+ 
+-async def get_revenue_summary(property_id: str, tenant_id: str) -> Dict[str, Any]:
++async def get_revenue_summary(
++    property_id: str,
++    tenant_id: str,
++    month: Optional[int] = None,
++    year: Optional[int] = None,
++) -> Dict[str, Any]:
+     """
+     Fetches revenue summary, utilizing caching to improve performance.
+     """
+-    cache_key = f"revenue:{property_id}"
+-    
++    period = f"{year:04d}-{month:02d}" if month and year else "all"
++    # Property IDs are only unique inside a tenant, so tenant and period must be
++    # part of the cache key to avoid cross-client data leakage.
++    cache_key = f"revenue:{tenant_id}:{property_id}:{period}"
++
+     # Try to get from cache
+     cached = await redis_client.get(cache_key)
+     if cached:
+         return json.loads(cached)
+-    
++
+     # Revenue calculation is delegated to the reservation service.
+     from app.services.reservations import calculate_total_revenue
+-    
++
+     # Calculate revenue
+-    result = await calculate_total_revenue(property_id, tenant_id)
+-    
++    result = await calculate_total_revenue(property_id, tenant_id, month=month, year=year)
++
+     # Cache the result for 5 minutes
+     await redis_client.setex(cache_key, 300, json.dumps(result))
+-    
++
+     return result
+diff --git a/backend/app/services/reservations.py b/backend/app/services/reservations.py
+--- a/backend/app/services/reservations.py
++++ b/backend/app/services/reservations.py
+@@ -1,109 +1,112 @@
+ from datetime import datetime
+-from decimal import Decimal
+-from typing import Dict, Any, List
++from decimal import Decimal, ROUND_HALF_UP
++from typing import Dict, Any, Optional
+ 
+-async def calculate_monthly_revenue(property_id: str, month: int, year: int, db_session=None) -> Decimal:
++async def calculate_monthly_revenue(property_id: str, tenant_id: str, month: int, year: int, db_session=None) -> Decimal:
+     """
+-    Calculates revenue for a specific month.
++    Calculates revenue for a specific month in the property's local timezone.
+     """
++    if db_session is None:
++        return Decimal('0.00')
+ 
+-    start_date = datetime(year, month, 1)
+-    if month < 12:
+-        end_date = datetime(year, month + 1, 1)
+-    else:
+-        end_date = datetime(year + 1, 1, 1)
+-        
+-    print(f"DEBUG: Querying revenue for {property_id} from {start_date} to {end_date}")
++    from sqlalchemy import text
+ 
+-    # SQL Simulation (This would be executed against the actual DB)
+-    query = """
+-        SELECT SUM(total_amount) as total
+-        FROM reservations
+-        WHERE property_id = $1
+-        AND tenant_id = $2
+-        AND check_in_date >= $3
+-        AND check_in_date < $4
+-    """
+-    
+-    # In production this query executes against a database session.
+-    # result = await db.fetch_val(query, property_id, tenant_id, start_date, end_date)
+-    # return result or Decimal('0')
+-    
+-    return Decimal('0') # Placeholder for now until DB connection is finalized
++    query = text("""
++        SELECT COALESCE(SUM(r.total_amount), 0) as total
++        FROM reservations r
++        JOIN properties p
++          ON p.id = r.property_id
++         AND p.tenant_id = r.tenant_id
++        WHERE r.property_id = :property_id
++          AND r.tenant_id = :tenant_id
++          AND EXTRACT(MONTH FROM (r.check_in_date AT TIME ZONE p.timezone)) = :month
++          AND EXTRACT(YEAR FROM (r.check_in_date AT TIME ZONE p.timezone)) = :year
++    """)
+ 
+-async def calculate_total_revenue(property_id: str, tenant_id: str) -> Dict[str, Any]:
++    result = await db_session.execute(query, {
++        "property_id": property_id,
++        "tenant_id": tenant_id,
++        "month": month,
++        "year": year,
++    })
++    total = result.scalar()
++    return Decimal(str(total or "0.00"))
++
++async def calculate_total_revenue(
++    property_id: str,
++    tenant_id: str,
++    month: Optional[int] = None,
++    year: Optional[int] = None,
++) -> Dict[str, Any]:
+     """
+     Aggregates revenue from database.
+     """
+     try:
+-        # Import database pool
+         from app.core.database_pool import DatabasePool
+-        
+-        # Initialize pool if needed
++        from sqlalchemy import text
++
+         db_pool = DatabasePool()
+         await db_pool.initialize()
+-        
+-        if db_pool.session_factory:
+-            async with db_pool.get_session() as session:
+-                # Use SQLAlchemy text for raw SQL
+-                from sqlalchemy import text
+-                
++
++        if not db_pool.session_factory:
++            raise Exception("Database pool not available")
++
++        async with db_pool.get_session() as session:
++            if month is not None and year is not None:
++                query = text("""
++                    SELECT 
++                        r.property_id,
++                        COALESCE(SUM(r.total_amount), 0) as total_revenue,
++                        COUNT(*) as reservation_count
++                    FROM reservations r
++                    JOIN properties p
++                      ON p.id = r.property_id
++                     AND p.tenant_id = r.tenant_id
++                    WHERE r.property_id = :property_id
++                      AND r.tenant_id = :tenant_id
++                      AND EXTRACT(MONTH FROM (r.check_in_date AT TIME ZONE p.timezone)) = :month
++                      AND EXTRACT(YEAR FROM (r.check_in_date AT TIME ZONE p.timezone)) = :year
++                    GROUP BY r.property_id
++                """)
++                params = {
++                    "property_id": property_id,
++                    "tenant_id": tenant_id,
++                    "month": month,
++                    "year": year,
++                }
++            else:
+                 query = text("""
+                     SELECT 
+                         property_id,
+-                        SUM(total_amount) as total_revenue,
++                        COALESCE(SUM(total_amount), 0) as total_revenue,
+                         COUNT(*) as reservation_count
+                     FROM reservations 
+                     WHERE property_id = :property_id AND tenant_id = :tenant_id
+                     GROUP BY property_id
+                 """)
+-                
+-                result = await session.execute(query, {
+-                    "property_id": property_id, 
+-                    "tenant_id": tenant_id
+-                })
+-                row = result.fetchone()
+-                
+-                if row:
+-                    total_revenue = Decimal(str(row.total_revenue))
+-                    return {
+-                        "property_id": property_id,
+-                        "tenant_id": tenant_id,
+-                        "total": str(total_revenue),
+-                        "currency": "USD", 
+-                        "count": row.reservation_count
+-                    }
+-                else:
+-                    # No reservations found for this property
+-                    return {
+-                        "property_id": property_id,
+-                        "tenant_id": tenant_id,
+-                        "total": "0.00",
+-                        "currency": "USD",
+-                        "count": 0
+-                    }
+-        else:
+-            raise Exception("Database pool not available")
+-            
++                params = {"property_id": property_id, "tenant_id": tenant_id}
++
++            result = await session.execute(query, params)
++            row = result.fetchone()
++
++            if row:
++                total_revenue = Decimal(str(row.total_revenue)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
++                return {
++                    "property_id": property_id,
++                    "tenant_id": tenant_id,
++                    "total": str(total_revenue),
++                    "currency": "USD", 
++                    "count": row.reservation_count
++                }
++
++            return {
++                "property_id": property_id,
++                "tenant_id": tenant_id,
++                "total": "0.00",
++                "currency": "USD",
++                "count": 0
++            }
++
+     except Exception as e:
+         print(f"Database error for {property_id} (tenant: {tenant_id}): {e}")
+-        
+-        # Create property-specific mock data for testing when DB is unavailable
+-        # This ensures each property shows different figures
+-        mock_data = {
+-            'prop-001': {'total': '1000.00', 'count': 3},
+-            'prop-002': {'total': '4975.50', 'count': 4}, 
+-            'prop-003': {'total': '6100.50', 'count': 2},
+-            'prop-004': {'total': '1776.50', 'count': 4},
+-            'prop-005': {'total': '3256.00', 'count': 3}
+-        }
+-        
+-        mock_property_data = mock_data.get(property_id, {'total': '0.00', 'count': 0})
+-        
+-        return {
+-            "property_id": property_id,
+-            "tenant_id": tenant_id, 
+-            "total": mock_property_data['total'],
+-            "currency": "USD",
+-            "count": mock_property_data['count']
+-        }
++        raise
+diff --git a/backend/app/api/v1/dashboard.py b/backend/app/api/v1/dashboard.py
+--- a/backend/app/api/v1/dashboard.py
++++ b/backend/app/api/v1/dashboard.py
+@@ -1,5 +1,6 @@
+ from fastapi import APIRouter, Depends, HTTPException
+-from typing import Dict, Any
++from typing import Dict, Any, Optional
++from decimal import Decimal, ROUND_HALF_UP
+ from app.services.cache import get_revenue_summary
+ from app.core.auth import authenticate_request as get_current_user
+ 
+@@ -8,18 +9,21 @@
+ @router.get("/dashboard/summary")
+ async def get_dashboard_summary(
+     property_id: str,
++    month: Optional[int] = None,
++    year: Optional[int] = None,
+     current_user: dict = Depends(get_current_user)
+ ) -> Dict[str, Any]:
+-    
++
+     tenant_id = getattr(current_user, "tenant_id", "default_tenant") or "default_tenant"
+-    
+-    revenue_data = await get_revenue_summary(property_id, tenant_id)
+-    
+-    total_revenue_float = float(revenue_data['total'])
+-    
++
++    revenue_data = await get_revenue_summary(property_id, tenant_id, month=month, year=year)
++
++    total_revenue = Decimal(str(revenue_data['total'])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
++
+     return {
+         "property_id": revenue_data['property_id'],
+-        "total_revenue": total_revenue_float,
++        "total_revenue": float(total_revenue),
++        "total_revenue_exact": str(total_revenue),
+         "currency": revenue_data['currency'],
+         "reservations_count": revenue_data['count']
+     }

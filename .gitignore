@@ -1,0 +1,30 @@
+# dependencies
+node_modules/
+frontend/node_modules/
+backend/__pycache__/
+__pycache__/
+*.pyc
+
+# environment
+.env
+.env.local
+.env.*.local
+
+# build outputs
+frontend/dist/
+frontend/build/
+build/
+dist/
+
+# logs
+*.log
+logs/
+
+# OS/editor
+.DS_Store
+.vscode/
+.idea/
+
+# docker/local db/cache
+*.sqlite
+*.db
